@@ -124,6 +124,15 @@
         ]
       },
       {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/corey/.claude/hooks/no-heredoc-write.py"
+          }
+        ]
+      },
+      {
         "matcher": "Workflow",
         "hooks": [
           {

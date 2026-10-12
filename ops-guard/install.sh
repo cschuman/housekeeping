@@ -11,8 +11,9 @@ say() { printf 'install: %s\n' "$*"; }
 sha() { shasum -a 256 "$1" | awk '{print $1}'; }
 
 # ---- gates: tests pass, files compile, proposal is not stale --------------
-python3 -m py_compile "$HERE/hooks/ops-guard.py" "$HERE/hooks/ops-lock-release.py"
+python3 -m py_compile "$HERE/hooks/ops-guard.py" "$HERE/hooks/ops-lock-release.py" "$HERE/hooks/no-heredoc-write.py"
 python3 "$HERE/hooks/ops-guard.test.py" >/dev/null 2>&1 || { say "tests FAILED; nothing installed"; exit 1; }
+python3 "$HERE/hooks/no-heredoc-write.test.py" >/dev/null 2>&1 || { say "no-heredoc-write tests FAILED; nothing installed"; exit 1; }
 python3 -c 'import json,sys;json.load(open(sys.argv[1]))' "$HERE/settings.proposed.json"
 cur="$(sha "$SETTINGS")"
 base="$(tr -d '[:space:]' < "$HERE/settings.base.sha256")"
@@ -24,7 +25,7 @@ fi
 
 # ---- hooks ---------------------------------------------------------------
 mkdir -p "$CL/hooks"
-for f in ops-guard.py ops-lock-release.py; do
+for f in ops-guard.py ops-lock-release.py no-heredoc-write.py; do
   if cmp -s "$HERE/hooks/$f" "$CL/hooks/$f"; then say "hooks/$f already current"
   else install -m 755 "$HERE/hooks/$f" "$CL/hooks/$f"; say "installed $CL/hooks/$f"; fi
 done

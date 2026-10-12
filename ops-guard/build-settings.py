@@ -62,6 +62,7 @@ def main():
     pre = hooks.setdefault("PreToolUse", [])
     add_hook(pre, "Bash", f"{HOOKS}/ops-guard.py", 10)
     add_hook(pre, "mcp__Neon__.*", f"{HOOKS}/ops-guard.py", 10)
+    add_hook(pre, "Bash", f"{HOOKS}/no-heredoc-write.py", 5)
     for ev in ("PostToolUse", "PostToolUseFailure"):  # release on success and on failure
         add_hook(hooks.setdefault(ev, []), "Bash", f"{HOOKS}/ops-lock-release.py", 5)
     with open(os.path.join(HERE, "settings.proposed.json"), "w") as fh:
