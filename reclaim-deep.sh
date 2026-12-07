@@ -120,6 +120,21 @@ if [ "$DO_WT" = 1 ]; then
         "$(sz "$wt")" "${wt#$PROJECTS_ROOT/}" "$dirty" "$unpushed"
       kept=$((kept+1)); continue
     fi
+    # A clean worktree can still CONTAIN other worktrees (lanes checked out in an
+    # ignored subfolder). Removing the parent takes them with it, so the parent
+    # is only removable when every worktree nested inside it is clean too.
+    nested_bad=""
+    while IFS= read -r g; do
+      n="${g%/.git}"
+      nd=$(git -C "$n" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+      nu=$(git -C "$n" log HEAD --not --remotes --oneline 2>/dev/null | wc -l | tr -d ' ')
+      if [ "${nd:-0}" -gt 0 ] || [ "${nu:-0}" -gt 0 ]; then nested_bad="${n#$wt/}"; break; fi
+    done < <(find "$wt" -mindepth 2 \( -name node_modules -o -name target \) -prune -o -name .git -print 2>/dev/null)
+    if [ -n "$nested_bad" ]; then
+      printf '  KEEP  %6s  %-58s [nested worktree has work: %s]\n' \
+        "$(sz "$wt")" "${wt#$PROJECTS_ROOT/}" "$nested_bad"
+      kept=$((kept+1)); continue
+    fi
     clean=$((clean+1))
     if [ "$RM_WT" != 1 ] || [ "$DRY" = 1 ]; then
       printf '  CLEAN %6s  %s\n' "$(sz "$wt")" "${wt#$PROJECTS_ROOT/}"
