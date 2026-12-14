@@ -105,12 +105,33 @@ done_n=$(awk -F'\t' '$2=="done"' "$MANIFEST" | wc -l | tr -d ' ')
 dead_n=$(awk -F'\t' '$2=="dead"' "$MANIFEST" | wc -l | tr -d ' ')
 active_n=$(awk -F'\t' '$2=="active"' "$MANIFEST" | wc -l | tr -d ' ')
 
+# ---- buckets: WIP from the NOW.md files on oddbox (statecards, oddbox Phase 4) ----
+# One ssh per account, short timeouts; an unreachable oddbox costs one line, never the report.
+buckets_section() {
+  local spec user path label text
+  echo "## Buckets (WIP from NOW.md on oddbox)"
+  echo
+  ssh -n -o BatchMode=yes -o ConnectTimeout=10 corey@oddbox true 2>/dev/null || {
+    echo "- oddbox unreachable; buckets skipped this week"; echo; return 0; }
+  for spec in "oddmind:work/NOW.md:Oddmind" "diagonal:work/NOW.md:Diagonal" \
+              "corey:work/fun/NOW.md:Fun" "corey:work/family/NOW.md:Family" "corey:work/shop/NOW.md:Shop"; do
+    IFS=: read -r user path label <<<"$spec"
+    text=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$user@oddbox" "cat ~/$path" 2>/dev/null) || {
+      echo "- **$label**: oddbox unreachable or no NOW.md yet"; continue; }
+    echo "**$label**"
+    printf '%s\n' "$text" | awk '/^## WIP/{w=1;next} /^## /{w=0} w && /^- ./{print}'
+    printf '%s\n' "$text" | awk '/statecards:start/{c=1;next} /statecards:end/{c=0} c && /^- /{n++} END{if(n) printf "- (%d live repos carded last night)\n", n}'
+    echo
+  done
+}
+
 # ---- report ---------------------------------------------------------------
 {
   echo "# State of the Estate — $(date '+%Y-%m-%d')"
   echo
   echo "**$total** projects at root · **$active_n** active · **$((done_n+dead_n))** shipped-or-retired (nice) · **$ARCHIVED** archived · **$unfiled** awaiting a verdict"
   echo
+  [ "${WARDEN_NO_BUCKETS:-0}" = "1" ] || buckets_section
   echo "## ⚠ Backup risk (the only irreversible problem)"
   echo
   echo "Not a git repo at all ($no_vcs):"
