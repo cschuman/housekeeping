@@ -110,7 +110,7 @@ def facts(repo, days):
         "name": os.path.basename(repo), "last": last, "age": age,
         "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
         "dirty": len(dirty), "ahead": ahead, "behind": behind, "upstream": upstream,
-        "commits21": len(log.splitlines()) if log else 0,
+        "commits21": int(git(repo, "rev-list", "--count", "--all", "--since=21.days") or 0),
         "log": log, "prs": prs, "notes": "\n".join(notes), "prev": prev,
     }
 
