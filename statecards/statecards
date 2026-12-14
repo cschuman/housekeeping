@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""statecards: a nightly "where you left off" card for every live repo, written by the local model.
+
+  statecards ROOT [ROOT ...]        card every live repo under each ROOT (a bucket folder)
+  statecards --dry-run ROOT ...     print the cards, write nothing
+  statecards --days N ROOT ...      "live" window (default 30 days of commits, or uncommitted work)
+
+For each git repo under ROOT (depth 3), the script gathers facts itself: last commit, branch,
+uncommitted files, unpushed commits, open PRs (gh, if logged in), the last 21 days of commit
+subjects, the head and tail of PLAN.md / TODO.md / NEXT.md, and the previous card. The local model only
+writes three short fields from those facts: where I left off, next step, blocked on.
+
+Writes:
+  <repo>/STATE.md      the card. Added to the repo's .git/info/exclude, so it is never committed
+                       and never shows in git status. A repo that tracks its own STATE.md is skipped.
+  <ROOT>/NOW.md        the block between the statecards markers is rewritten: one line per carded
+                       repo, newest first. Everything outside the markers is yours and is kept.
+
+The model is reached through the oddbox llm-gate with this account's own key
+(~/.config/oddbox-llm/key), so nothing leaves the box. Gate down: old cards stay, exit 1.
+"""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+GATE = os.environ.get("STATECARDS_GATE", "http://127.0.0.1:8080")
+MODEL = os.environ.get("STATECARDS_MODEL", "qwen4-35b")
+KEY_FILE = os.path.expanduser(os.environ.get("STATECARDS_KEY_FILE", "~/.config/oddbox-llm/key"))
+START, END = "<!-- statecards:start -->", "<!-- statecards:end -->"
+NOTES = ("PLAN.md", "TODO.md", "NEXT.md", "NOW.md")
+SKIP_DIRS = {"node_modules", "target", ".venv", "venv", "dist", "build", ".git"}
+
+SYSTEM = (
+    "You write a three-field status card for one software or document repo, for its owner, who has ADHD "
+    "and reads this first thing to remember where they were. Use ONLY the facts given. Plain English, "
+    "first person is fine, no em-dashes, no hype, no markdown. Each field is at most two short sentences. "
+    "left_off: what the most recent work was, named concretely from commit subjects. "
+    "next: the single most likely next step, taken from the notes or the trend of the commits; if the "
+    "facts do not show one, say what is unclear. "
+    "blocked: what it waits on (an open PR, unpushed or uncommitted work, a question in the notes), "
+    "or the word nothing. If there were no commits in the window, say so plainly in left_off."
+)
+SCHEMA = {
+    "type": "object",
+    "properties": {"left_off": {"type": "string"}, "next": {"type": "string"}, "blocked": {"type": "string"}},
+    "required": ["left_off", "next", "blocked"],
+}
+
+
+def git(repo, *args, timeout=60):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=timeout)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def find_repos(root):
+    out = []
+    for dirpath, dirnames, _ in os.walk(root):
+        depth = dirpath[len(root):].count(os.sep)
+        if os.path.isdir(os.path.join(dirpath, ".git")):
+            out.append(dirpath)
+        dirnames[:] = [] if depth >= 3 else sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+    return out
+
+
+def facts(repo, days):
+    if os.environ.get("STATECARDS_NO_FETCH") != "1":
+        try:
+            git(repo, "fetch", "--quiet", "--prune", "origin", timeout=90)
+        except subprocess.TimeoutExpired:
+            pass
+    last = git(repo, "log", "-1", "--format=%cs")
+    if not last:
+        return None
+    age = (dt.date.today() - dt.date.fromisoformat(last)).days
+    dirty = [l for l in git(repo, "status", "--porcelain").splitlines() if not l.endswith("STATE.md")]
+    if age > days and not dirty:
+        return None
+    upstream = git(repo, "rev-parse", "--abbrev-ref", "@{upstream}")
+    ahead = git(repo, "rev-list", "--count", "@{upstream}..HEAD") if upstream else ""
+    behind = git(repo, "rev-list", "--count", "HEAD..@{upstream}") if upstream else ""
+    log = git(repo, "log", "--all", "--since=21.days", "--format=%cs %s", "-n", "40")
+    prs = ""
+    try:
+        r = subprocess.run(["gh", "pr", "list", "--state", "open", "--limit", "10",
+                            "--json", "number,title,isDraft,headRefName"],
+                           cwd=repo, capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            prs = "\n".join("#%d %s%s (%s)" % (p["number"], "[draft] " if p["isDraft"] else "", p["title"],
+                                                 p["headRefName"]) for p in json.loads(r.stdout or "[]"))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    notes = []
+    for name in NOTES:
+        p = os.path.join(repo, name)
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            # Plans grow at the bottom, so the tail is where the current work is.
+            part = lines if len(lines) <= 70 else lines[:25] + ["[...]\n"] + lines[-45:]
+            notes.append("--- %s (head and tail) ---\n%s" % (name, "".join(part)))
+    prev = ""
+    p = os.path.join(repo, "STATE.md")
+    if os.path.isfile(p):
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            prev = fh.read()[:1500]
+    return {
+        "name": os.path.basename(repo), "last": last, "age": age,
+        "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+        "dirty": len(dirty), "ahead": ahead, "behind": behind, "upstream": upstream,
+        "commits21": len(log.splitlines()) if log else 0,
+        "log": log, "prs": prs, "notes": "\n".join(notes), "prev": prev,
+    }
+
+
+def ask(f, key):
+    user = (
+        "Repo: %(name)s\nToday: %(today)s\nLast commit: %(last)s (%(age)d days ago) on branch %(branch)s\n"
+        "Uncommitted files: %(dirty)d\nUnpushed commits: %(ahead)s\nCommits on origin not pulled here: %(behind)s\n"
+        "Open PRs:\n%(prs)s\n\nCommits in the last 21 days, newest first:\n%(log)s\n\n%(notes)s\n\n"
+        "Previous card (may be stale):\n%(prev)s"
+    ) % dict(f, today=dt.date.today().isoformat(), prs=f["prs"] or "none", log=f["log"] or "none",
+             ahead=f["ahead"] or "0", behind=f["behind"] or "0", prev=f["prev"] or "none")
+    body = json.dumps({
+        "model": MODEL, "max_tokens": 700, "temperature": 0.3,
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user[:24000]}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "card", "schema": SCHEMA}},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }).encode()
+    req = urllib.request.Request(GATE + "/v1/chat/completions", body,
+                                 {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        d = json.load(r)
+    card = json.loads(d["choices"][0]["message"]["content"])
+    return {k: " ".join(str(card.get(k, "")).replace("—", ", ").split()) for k in ("left_off", "next", "blocked")}
+
+
+def render(f, c):
+    bits = ["last commit %s (%s)" % (f["last"], "today" if f["age"] == 0 else "%d days ago" % f["age"]),
+            "branch %s" % f["branch"], "%d commits in 21 days" % f["commits21"]]
+    if f["dirty"]:
+        bits.append("%d uncommitted files" % f["dirty"])
+    if f["ahead"] not in ("", "0"):
+        bits.append("%s unpushed commits" % f["ahead"])
+    if f["prs"]:
+        bits.append("%d open PRs" % len(f["prs"].splitlines()))
+    return (
+        "# STATE: %s\n\n_Written %s by the local model from git history. Not committed. "
+        "Rewritten nightly by statecards._\n\n**Where I left off:** %s\n\n**Next step:** %s\n\n**Blocked on:** %s\n\n"
+        "Facts: %s\n" % (f["name"], dt.date.today().isoformat(), c["left_off"], c["next"], c["blocked"], " · ".join(bits))
+    )
+
+
+def exclude(repo):
+    p = os.path.join(repo, ".git", "info", "exclude")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    text = open(p).read() if os.path.exists(p) else ""
+    if "/STATE.md" not in text.split("\n"):
+        with open(p, "a") as fh:
+            fh.write(("" if text.endswith("\n") or not text else "\n") + "/STATE.md\n")
+
+
+def write_now(root, rows):
+    p = os.path.join(root, "NOW.md")
+    block = [START, "## Live repos, newest first (auto, %s)" % dt.date.today().isoformat(), ""]
+    for f, c in sorted(rows, key=lambda r: r[0]["age"]):
+        rel = os.path.relpath(f["repo"], root)
+        block.append("- **%s** (%s): next: %s Blocked: %s [card](%s/STATE.md)" % (
+            rel, "today" if f["age"] == 0 else "%dd" % f["age"], c["next"], c["blocked"], rel))
+    block.append(END)
+    block = "\n".join(block)
+    if os.path.exists(p):
+        text = open(p, encoding="utf-8").read()
+        if START in text and END in text:
+            text = text[:text.index(START)] + block + text[text.index(END) + len(END):]
+        else:
+            text = text.rstrip("\n") + "\n\n" + block + "\n"
+    else:
+        text = ("# NOW: %s\n\n## WIP (at most 3; starting one means parking one)\n\n- \n\n"
+                "## Parked\n\n- \n\n%s\n" % (os.path.basename(root.rstrip("/")), block))
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, p)
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    days = 30
+    if "--days" in argv:
+        days = int(argv[argv.index("--days") + 1])
+        argv = argv[:argv.index("--days")] + argv[argv.index("--days") + 2:]
+    roots = [os.path.abspath(os.path.expanduser(a)) for a in argv if a != "--dry-run"]
+    if not roots:
+        print(__doc__)
+        return 2
+    key = open(KEY_FILE).read().strip()
+    failed = 0
+    for root in roots:
+        rows = []
+        for repo in find_repos(root):
+            if git(repo, "ls-files", "STATE.md"):
+                print("skip %s: it tracks its own STATE.md" % repo)
+                continue
+            try:
+                f = facts(repo, days)
+                if f is None:
+                    continue
+                f["repo"] = repo
+                c = ask(f, key)
+            except Exception as e:  # one bad repo must not stop the night
+                print("FAIL %s: %s" % (repo, e), file=sys.stderr)
+                failed += 1
+                continue
+            text = render(f, c)
+            if dry:
+                print(text)
+            else:
+                exclude(repo)
+                with open(os.path.join(repo, "STATE.md"), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            rows.append((f, c))
+        if not dry and rows:
+            write_now(root, rows)
+        print("%s: %d cards" % (root, len(rows)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
